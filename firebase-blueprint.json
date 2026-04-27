@@ -1,0 +1,23 @@
+{
+  "entities": {
+    "Report": {
+      "title": "Report",
+      "description": "An image inference report",
+      "type": "object",
+      "properties": {
+        "timestamp": { "type": "string" },
+        "location": { "type": "string" },
+        "objectsJson": { "type": "string", "description": "Stringified JSON of detected objects" },
+        "imageBase64": { "type": "string" },
+        "userId": { "type": "string" }
+      },
+      "required": ["timestamp", "location", "objectsJson", "imageBase64", "userId"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "Reports owned by the user"
+    }
+  }
+}
