@@ -1,0 +1,6 @@
+{
+  "name": "Nano Banana Build Sim",
+  "description": "Image analysis tool that detects objects, infers hidden structures, and generates time-series construction simulations using Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
