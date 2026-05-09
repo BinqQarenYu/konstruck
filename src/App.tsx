@@ -1,13 +1,15 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import JSZip from 'jszip';
-import { UploadCloud, Image as ImageIcon, Wand2, Loader2, Save, Play, Layers, Settings, X, LogOut, ZoomIn, ZoomOut, Maximize, Download, Globe, Search, ExternalLink } from 'lucide-react';
+import { UploadCloud, Image as ImageIcon, Wand2, Loader2, Save, Play, Layers, Settings, X, LogOut, ZoomIn, ZoomOut, Maximize, Download, Globe, Search, ExternalLink, Undo2, Redo2, Trash, ChevronLeft, ChevronRight, ChevronDown, Pause, Repeat, RotateCcw, PenTool, Video, Film } from 'lucide-react';
 import { TransformWrapper, TransformComponent, ReactZoomPanPinchRef } from 'react-zoom-pan-pinch';
 import { Panel, Group as PanelGroup, Separator as PanelResizeHandle } from 'react-resizable-panels';
-import { analyzeImage, generateRevisedImage, generateStageImage, searchAlternatives, SearchAlternative, ImageReport, STAGES } from './lib/gemini';
+import { Toaster, toast } from 'sonner';
+import { analyzeImage, generateRevisedImage, generateStageImage, searchAlternatives, SearchAlternative, ImageReport, STAGES, generateVeoVideoTransition } from './lib/gemini';
 import { fileToBase64, cn, exportVideoBlob } from './lib/utils';
 import { auth, signInWithGoogle, logOut } from './lib/firebase';
 import { User, onAuthStateChanged } from 'firebase/auth';
 import { get, set } from 'idb-keyval';
+import { Rnd } from 'react-rnd';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -39,6 +41,96 @@ class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundarySta
   }
 }
 
+const KEYWORDS = [
+  'background', 'environment', 'scene', 'objects', 'removed', 
+  'base', 'foundation', 'construction', 'wall', 'framing', 
+  'structural', 'studs', 'stairway', 'loft', 'roof', 'trusses', 
+  'exterior', 'cladding', 'siding', 'windows', 'finished', 
+  'flooring', 'railings', 'shingling', 'interior', 'furniture', 
+  'landscaping', 'completed', 'built', 'installed', 'added',
+  'painted', 'decorated', 'glass', 'concrete', 'wood', 'steel',
+  'metal', 'brick', 'stone', 'tiles', 'paneling', 'drywall'
+];
+
+interface PromptEditorProps {
+  value: string;
+  onChange: (value: string) => void;
+  onReset: () => void;
+  defaultPrompt: string;
+  rows?: number;
+  className?: string;
+}
+
+const PromptEditor: React.FC<PromptEditorProps> = ({ value, onChange, onReset, defaultPrompt, rows = 3, className }) => {
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const [isFocused, setIsFocused] = useState(false);
+
+  const handleScroll = (e: React.UIEvent<HTMLTextAreaElement>) => {
+    if (overlayRef.current) {
+      overlayRef.current.scrollTop = e.currentTarget.scrollTop;
+      overlayRef.current.scrollLeft = e.currentTarget.scrollLeft;
+    }
+  };
+
+  const renderHighlighted = (text: string) => {
+    if (!text) return null;
+    const regex = new RegExp(`\\b(${KEYWORDS.join('|')})\\b`, 'gi');
+    const parts = text.split(regex);
+    return parts.map((part, i) => {
+      if (KEYWORDS.includes(part.toLowerCase())) {
+        return <span key={i} className="text-nb-accent font-semibold">{part}</span>;
+      }
+      return <span key={i}>{part}</span>;
+    });
+  };
+
+  const isChanged = value !== defaultPrompt;
+
+  return (
+    <div className={cn("relative flex flex-col w-full bg-[#0a0a0c] rounded-md border transition-colors", isFocused ? "border-nb-accent" : "border-nb-border", className)}>
+      <div className="relative w-full overflow-hidden" style={{ minHeight: `${rows * 1.5 + 1}rem` }}>
+        <div 
+          ref={overlayRef}
+          className="absolute inset-0 p-2 text-xs leading-relaxed text-nb-text font-sans whitespace-pre-wrap break-words pointer-events-none overflow-y-auto"
+          aria-hidden="true"
+        >
+          {renderHighlighted(value)}
+          {value.endsWith('\n') && <br/>}
+        </div>
+        <textarea
+          className="absolute inset-0 w-full h-full p-2 text-xs leading-relaxed text-transparent bg-transparent caret-nb-accent outline-none resize-none custom-scrollbar z-10"
+          value={value}
+          onChange={(e) => {
+            if (e.target.value.length <= 400) {
+              onChange(e.target.value);
+            }
+          }}
+          onScroll={handleScroll}
+          onFocus={() => setIsFocused(true)}
+          onBlur={() => setIsFocused(false)}
+          spellCheck={false}
+        />
+      </div>
+      <div className="flex items-center justify-between px-2 py-1 bg-nb-panel border-t border-nb-border text-[10px] select-none rounded-b-md">
+        <span className={cn("font-mono tracking-wider", value.length >= 380 ? "text-red-400 font-bold" : "text-nb-text-dim")}>
+          {value.length} / 400
+        </span>
+        <button 
+          onClick={onReset}
+          disabled={!isChanged}
+          className={cn(
+            "flex items-center gap-1 font-bold uppercase tracking-widest transition-colors", 
+            isChanged ? "text-nb-text hover:text-nb-accent" : "text-nb-text-dim/50 cursor-not-allowed"
+          )}
+          title="Reset to default prompt"
+        >
+          <RotateCcw className="w-3 h-3" /> Reset
+        </button>
+      </div>
+    </div>
+  );
+};
+
 export default function AppWrapper() {
   return (
     <ErrorBoundary>
@@ -63,13 +155,20 @@ function App() {
   const [stages, setStages] = useState<(string | null)[]>(new Array(9).fill(null));
   const [stagePrompts, setStagePrompts] = useState<string[]>([...STAGES]);
   const [stageReferences, setStageReferences] = useState<(string | null)[]>(new Array(9).fill(null));
+  const [stageVideos, setStageVideos] = useState<(string | null)[]>(new Array(9).fill(null));
+  const [generatingVideoIndex, setGeneratingVideoIndex] = useState<number | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
   const [activeStageIndex, setActiveStageIndex] = useState<number>(-1);
   const [selectedStageIndex, setSelectedStageIndex] = useState<number | null>(null);
   
   const [isPlayingVideo, setIsPlayingVideo] = useState(false);
   const [videoFrameIndex, setVideoFrameIndex] = useState(0);
+  const [videoFps, setVideoFps] = useState(1);
+  const [isVideoPaused, setIsVideoPaused] = useState(false);
+  const [isVideoLooping, setIsVideoLooping] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [veoVideoUrl, setVeoVideoUrl] = useState<string | null>(null);
+  const [isGeneratingVeo, setIsGeneratingVeo] = useState(false);
   
   const [activeAlternativeSearch, setActiveAlternativeSearch] = useState<{
     objectId: string;
@@ -81,16 +180,113 @@ function App() {
 
   const handleSearchAlternativesClick = async (objectId: string, objName: string, material: string) => {
     setActiveAlternativeSearch({ objectId, objName, material, loading: true, results: [] });
-    const results = await searchAlternatives(objName, material);
-    setActiveAlternativeSearch(prev => prev?.objectId === objectId ? { ...prev, loading: false, results } : prev);
+    try {
+      const results = await searchAlternatives(objName, material);
+      setActiveAlternativeSearch(prev => prev?.objectId === objectId ? { ...prev, loading: false, results } : prev);
+    } catch (e: any) {
+      console.error(e);
+      toast.error(e?.message || 'Failed to perform internet research for material alternatives.');
+      setActiveAlternativeSearch(prev => prev?.objectId === objectId ? { ...prev, loading: false, results: [] } : prev);
+    }
   };
 
   const [activeTab, setActiveTab] = useState<'phase1' | 'phase2'>('phase1');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [selectedModel, setSelectedModel] = useState('gemini-2.5-flash');
+  const [outputAspectRatio, setOutputAspectRatio] = useState('1:1');
   const [hoveredObjectId, setHoveredObjectId] = useState<string | null>(null);
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null);
+  const [checkedObjectIds, setCheckedObjectIds] = useState<Set<string>>(new Set());
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
   const [isLoaded, setIsLoaded] = useState(false);
+
+  const [reportHistory, setReportHistory] = useState<ImageReport[]>([]);
+  const [reportFuture, setReportFuture] = useState<ImageReport[]>([]);
+  const historyTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  type StagesState = {
+    stages: (string | null)[];
+    stagePrompts: string[];
+    stageReferences: (string | null)[];
+    stageVideos: (string | null)[];
+  };
+
+  const [stageHistory, setStageHistory] = useState<StagesState[]>([]);
+  const [stageFuture, setStageFuture] = useState<StagesState[]>([]);
+  const stageHistoryTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  const getCurrentStagesState = (): StagesState => ({
+    stages,
+    stagePrompts,
+    stageReferences,
+    stageVideos
+  });
+
+  const saveStageHistory = () => {
+    if (!stageHistoryTimeoutRef.current) {
+        setStageHistory(prev => [...prev, getCurrentStagesState()]);
+        setStageFuture([]);
+    } else {
+        clearTimeout(stageHistoryTimeoutRef.current);
+    }
+    stageHistoryTimeoutRef.current = setTimeout(() => {
+        stageHistoryTimeoutRef.current = null;
+    }, 500);
+  };
+
+  const handleStageUndo = () => {
+    if (stageHistory.length === 0) return;
+    if (stageHistoryTimeoutRef.current) {
+        clearTimeout(stageHistoryTimeoutRef.current);
+        stageHistoryTimeoutRef.current = null;
+    }
+    const previous = stageHistory[stageHistory.length - 1];
+    setStageFuture(prev => [getCurrentStagesState(), ...prev]);
+    setStageHistory(prev => prev.slice(0, -1));
+    setStages(previous.stages);
+    setStagePrompts(previous.stagePrompts);
+    setStageReferences(previous.stageReferences);
+    setStageVideos(previous.stageVideos);
+  };
+
+  const handleStageRedo = () => {
+    if (stageFuture.length === 0) return;
+    if (stageHistoryTimeoutRef.current) {
+        clearTimeout(stageHistoryTimeoutRef.current);
+        stageHistoryTimeoutRef.current = null;
+    }
+    const next = stageFuture[0];
+    setStageHistory(prev => [...prev, getCurrentStagesState()]);
+    setStageFuture(prev => prev.slice(1));
+    setStages(next.stages);
+    setStagePrompts(next.stagePrompts);
+    setStageReferences(next.stageReferences);
+    setStageVideos(next.stageVideos);
+  };
+
+  const handleUndo = () => {
+    if (!report || reportHistory.length === 0) return;
+    if (historyTimeoutRef.current) {
+        clearTimeout(historyTimeoutRef.current);
+        historyTimeoutRef.current = null;
+    }
+    const previous = reportHistory[reportHistory.length - 1];
+    setReportFuture(prev => [report, ...prev]);
+    setReportHistory(prev => prev.slice(0, -1));
+    setReport(previous);
+  };
+
+  const handleRedo = () => {
+    if (!report || reportFuture.length === 0) return;
+    if (historyTimeoutRef.current) {
+        clearTimeout(historyTimeoutRef.current);
+        historyTimeoutRef.current = null;
+    }
+    const next = reportFuture[0];
+    setReportHistory(prev => [...prev, report]);
+    setReportFuture(prev => prev.slice(1));
+    setReport(next);
+  };
 
   useEffect(() => {
     async function loadData() {
@@ -105,6 +301,7 @@ function App() {
           if (saved.stagePrompts) setStagePrompts(saved.stagePrompts);
           if (saved.stageReferences) setStageReferences(saved.stageReferences);
           if (saved.selectedModel) setSelectedModel(saved.selectedModel);
+          if (saved.outputAspectRatio) setOutputAspectRatio(saved.outputAspectRatio);
         }
       } catch (err) {
         console.error('Failed to load project data', err);
@@ -124,11 +321,117 @@ function App() {
       stages,
       stagePrompts,
       stageReferences,
-      selectedModel
+      selectedModel,
+      outputAspectRatio
     };
     set('nb2-project-data', data).catch(err => console.error('Failed to save project data', err));
-  }, [isLoaded, originalImage, originalMime, report, revisedImage, stages, stagePrompts, stageReferences, selectedModel]);
+  }, [isLoaded, originalImage, originalMime, report, revisedImage, stages, stagePrompts, stageReferences, selectedModel, outputAspectRatio]);
   
+  const toggleObjectCheck = (id: string) => {
+    const newSet = new Set(checkedObjectIds);
+    if (newSet.has(id)) {
+      newSet.delete(id);
+    } else {
+      newSet.add(id);
+    }
+    setCheckedObjectIds(newSet);
+  };
+
+  const toggleCollapse = (id: string) => {
+    const newSet = new Set(collapsedIds);
+    if (newSet.has(id)) {
+      newSet.delete(id);
+    } else {
+      newSet.add(id);
+    }
+    setCollapsedIds(newSet);
+  };
+
+  const handleGroupSelected = () => {
+    if (!report || checkedObjectIds.size < 2) return;
+    
+    // Pick the first checked object as parent or create a generic parent?
+    // Let's create a new 'Group' object and set it as parent.
+    const newId = `group-${Date.now()}`;
+    const newGroup: ImageReport['objects'][0] = {
+      id: newId,
+      name: 'Grouped Object',
+      description: 'A manually grouped object',
+      color: 'Mixed',
+      locationX: 0,
+      locationY: 0,
+      ratioToWhole: 0,
+      approximateDimension: 'Unknown',
+      orientationToVanishingPoint: 'Unknown',
+      objectOrientation: 'Mixed',
+      confidenceScore: 1,
+      hiddenElements: 'None',
+      inferredMaterial: 'Mixed',
+      parentId: null
+    };
+
+    if (!historyTimeoutRef.current) {
+        setReportHistory(prev => [...prev, report]);
+        setReportFuture([]);
+    } else {
+        clearTimeout(historyTimeoutRef.current);
+    }
+    historyTimeoutRef.current = setTimeout(() => {
+        historyTimeoutRef.current = null;
+    }, 500);
+
+    const newObjects = [newGroup, ...report.objects.map(obj => {
+      if (checkedObjectIds.has(obj.id)) {
+        return { ...obj, parentId: newId };
+      }
+      return obj;
+    })];
+
+    setReport({ ...report, objects: newObjects });
+    setCheckedObjectIds(new Set());
+  };
+
+  const handleAddObject = () => {
+    if (!report) return;
+
+    const newId = `obj-manual-${Date.now()}`;
+    const newObject: ImageReport['objects'][0] = {
+      id: newId,
+      name: 'New Object',
+      description: 'Manually added object',
+      color: '#ffffff',
+      locationX: 50,
+      locationY: 50,
+      ratioToWhole: 0.1,
+      approximateDimension: '1x1',
+      orientationToVanishingPoint: 'Facing Camera',
+      objectOrientation: 'Upright',
+      confidenceScore: 1,
+      hiddenElements: 'None',
+      inferredMaterial: 'Unknown',
+      parentId: null
+    };
+
+    if (!historyTimeoutRef.current) {
+        setReportHistory(prev => [...prev, report]);
+        setReportFuture([]);
+    }
+    const newObjects = [newObject, ...report.objects];
+    setReport({ ...report, objects: newObjects });
+  };
+
+  const handleDeleteObject = (id: string, name: string) => {
+    if (!report) return;
+    if (window.confirm(`Are you sure you want to delete "${name}"? This action cannot be undone.`)) {
+      if (!historyTimeoutRef.current) {
+          setReportHistory(prev => [...prev, report]);
+          setReportFuture([]);
+      }
+      const newObjects = report.objects.filter(obj => obj.id !== id);
+      setReport({ ...report, objects: newObjects });
+    }
+  };
+
   const flattenedObjects = React.useMemo(() => {
     if (!report?.objects) return [];
     const objMap = new Map<string, { obj: ImageReport['objects'][0], index: number, children: any[] }>();
@@ -143,14 +446,16 @@ function App() {
       }
     });
 
-    const flattened: { obj: ImageReport['objects'][0], index: number, depth: number }[] = [];
+    const flattened: { obj: ImageReport['objects'][0], index: number, depth: number, hasChildren: boolean }[] = [];
     const traverse = (node: any, depth: number) => {
-      flattened.push({ obj: node.obj, index: node.index, depth });
-      node.children.forEach((child: any) => traverse(child, depth + 1));
+      flattened.push({ obj: node.obj, index: node.index, depth, hasChildren: node.children.length > 0 });
+      if (!collapsedIds.has(node.obj.id)) {
+        node.children.forEach((child: any) => traverse(child, depth + 1));
+      }
     };
     roots.forEach(root => traverse(root, 0));
     return flattened;
-  }, [report?.objects]);
+  }, [report?.objects, collapsedIds]);
 
   const getDisplayColor = (colorStr: string) => {
     if (!colorStr) return undefined;
@@ -167,8 +472,10 @@ function App() {
   };
 
   const [colWidths, setColWidths] = useState<Record<string, number>>({
+    select: 40,
     id: 70,
     name: 200,
+    description: 250,
     color: 140,
     location: 160,
     orientation: 150,
@@ -212,6 +519,10 @@ function App() {
   
   const fileInputRef = useRef<HTMLInputElement>(null);
   const transformRef = useRef<ReactZoomPanPinchRef>(null);
+  const imageContainerRef = useRef<HTMLDivElement>(null);
+  const [isDrawBoxMode, setIsDrawBoxMode] = useState(false);
+  const [drawStart, setDrawStart] = useState<{x: number, y: number} | null>(null);
+  const [drawCurrent, setDrawCurrent] = useState<{x: number, y: number} | null>(null);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
@@ -223,36 +534,41 @@ function App() {
 
   useEffect(() => {
     let interval: ReturnType<typeof setInterval>;
-    if (isPlayingVideo) {
+    if (isPlayingVideo && !isVideoPaused) {
       const validFrames = [originalImage, ...stages.filter(s => s !== null)] as string[];
       if (validFrames.length > 0) {
         interval = setInterval(() => {
           setVideoFrameIndex((prev) => {
             if (prev >= validFrames.length - 1) {
-              setIsPlayingVideo(false);
-              return prev;
+              if (isVideoLooping) {
+                return 0;
+              } else {
+                setIsPlayingVideo(false);
+                return prev;
+              }
             }
             return prev + 1;
           });
-        }, 1000); // 1 second per frame (low tier simulation speed)
+        }, 1000 / videoFps); 
       } else {
         setIsPlayingVideo(false);
       }
     }
     return () => clearInterval(interval);
-  }, [isPlayingVideo, stages, originalImage]);
+  }, [isPlayingVideo, isVideoPaused, stages, originalImage, videoFps, isVideoLooping]);
 
   const handleLogin = async () => {
     if (isLoggingIn) return;
     setIsLoggingIn(true);
     try {
       await signInWithGoogle();
+      toast.success('Successfully signed in');
     } catch (error) {
       console.error(error);
       if (error instanceof Error && error.message.includes('auth/cancelled-popup-request')) {
         // Ignore cancelled popup errors, they usually happen if the user closes it manually
       } else {
-        alert('Failed to sign in. Please try again.');
+        toast.error('Failed to sign in. Please try again or check permissions.');
       }
     } finally {
       setIsLoggingIn(false);
@@ -312,16 +628,180 @@ function App() {
       setIsAnalyzing(true);
       const result = await analyzeImage(base64Data, file.type, selectedModel);
       setReport(result);
-    } catch (err) {
+      toast.success('Image successfully analyzed');
+    } catch (err: any) {
       console.error(err);
-      alert('Failed to analyze image. Check console.');
+      toast.error(err?.message || 'Failed to analyze image. Ensure your AI API configuration is fully enabled.');
     } finally {
       setIsAnalyzing(false);
     }
   };
 
+  const handleUpdateId = (oldId: string, newId: string): boolean => {
+    if (!report || !newId.trim() || oldId === newId) return false;
+    
+    // Check if new ID already exists
+    if (report.objects.some(obj => obj.id === newId)) {
+        toast.warning("This ID is already in use by another object.");
+        return false;
+    }
+
+    if (!historyTimeoutRef.current) {
+        setReportHistory(prev => [...prev, report]);
+        setReportFuture([]);
+    } else {
+        clearTimeout(historyTimeoutRef.current);
+    }
+    historyTimeoutRef.current = setTimeout(() => {
+        historyTimeoutRef.current = null;
+    }, 500);
+
+    const newObjects = report.objects.map(obj => {
+        const nextObj = { ...obj };
+        let changed = false;
+        if (nextObj.id === oldId) {
+            nextObj.id = newId;
+            changed = true;
+        }
+        // Update parentId reference across *all* objects that match the oldId
+        if (nextObj.parentId === oldId) {
+            nextObj.parentId = newId;
+            changed = true;
+        }
+        return changed ? nextObj : obj;
+    });
+
+    setReport({ ...report, objects: newObjects });
+
+    // Update checkedObjectIds if oldId was checked
+    if (checkedObjectIds.has(oldId)) {
+        const newChecked = new Set(checkedObjectIds);
+        newChecked.delete(oldId);
+        newChecked.add(newId);
+        setCheckedObjectIds(newChecked);
+    }
+
+    // Update collapsedIds if oldId was collapsed
+    if (collapsedIds.has(oldId)) {
+        const newCollapsed = new Set(collapsedIds);
+        newCollapsed.delete(oldId);
+        newCollapsed.add(newId);
+        setCollapsedIds(newCollapsed);
+    }
+
+    return true;
+  };
+
+  const handleUpdateFieldByObjId = (objId: string, field: string, value: any) => {
+    if (!report) return;
+    const index = report.objects.findIndex(o => o.id === objId);
+    if (index !== -1) {
+      handleUpdateField(index, field, value);
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent) => {
+    if (!isDrawBoxMode || !selectedObjectId) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const y = (e.clientY - rect.top) / rect.height;
+    setDrawStart({ x, y });
+    setDrawCurrent({ x, y });
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    if (!drawStart) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    setDrawCurrent({ x, y });
+  };
+
+  const handlePointerUp = () => {
+    if (drawStart && drawCurrent && selectedObjectId) {
+      const xmin = Math.min(drawStart.x, drawCurrent.x);
+      const xmax = Math.max(drawStart.x, drawCurrent.x);
+      const ymin = Math.min(drawStart.y, drawCurrent.y);
+      const ymax = Math.max(drawStart.y, drawCurrent.y);
+      
+      if (xmax - xmin > 0.01 && ymax - ymin > 0.01) {
+        // Clear polygon so the bounding box takes precedence
+        handleUpdateFieldByObjId(selectedObjectId, 'polygon', undefined);
+        handleUpdateFieldByObjId(selectedObjectId, 'boundingBox', { xmin, ymin, xmax, ymax });
+      }
+    }
+    setDrawStart(null);
+    setDrawCurrent(null);
+  };
+
+  const handleDragStop = (objId: string, e: any, d: any) => {
+    if (!imageContainerRef.current || !report) return;
+    const obj = report.objects.find(o => o.id === objId);
+    if (!obj) return;
+    let bBox = obj.boundingBox;
+    if (!bBox && obj.polygon && obj.polygon.length > 0) {
+      bBox = {
+        xmin: Math.min(...obj.polygon.map(p => p.x)),
+        ymin: Math.min(...obj.polygon.map(p => p.y)),
+        xmax: Math.max(...obj.polygon.map(p => p.x)),
+        ymax: Math.max(...obj.polygon.map(p => p.y)),
+      };
+    }
+    if (!bBox) return;
+    const { width: cWidth, height: cHeight } = imageContainerRef.current.getBoundingClientRect();
+    const xmin = d.x / cWidth;
+    const ymin = d.y / cHeight;
+    const boxWidth = bBox.xmax - bBox.xmin;
+    const boxHeight = bBox.ymax - bBox.ymin;
+    handleUpdateFieldByObjId(objId, 'polygon', undefined);
+    handleUpdateFieldByObjId(objId, 'boundingBox', {
+      xmin, ymin,
+      xmax: xmin + boxWidth,
+      ymax: ymin + boxHeight
+    });
+  };
+
+  const handleResizeStop = (objId: string, e: any, dir: any, ref: any, delta: any, position: any) => {
+    if (!imageContainerRef.current || !report) return;
+    const obj = report.objects.find(o => o.id === objId);
+    if (!obj) return;
+    let bBox = obj.boundingBox;
+    if (!bBox && obj.polygon && obj.polygon.length > 0) {
+      bBox = {
+        xmin: Math.min(...obj.polygon.map(p => p.x)),
+        ymin: Math.min(...obj.polygon.map(p => p.y)),
+        xmax: Math.max(...obj.polygon.map(p => p.x)),
+        ymax: Math.max(...obj.polygon.map(p => p.y)),
+      };
+    }
+    if (!bBox) return;
+    const { width: cWidth, height: cHeight } = imageContainerRef.current.getBoundingClientRect();
+    const width = parseFloat(ref.style.width) / cWidth;
+    const height = parseFloat(ref.style.height) / cHeight;
+    const xmin = position.x / cWidth;
+    const ymin = position.y / cHeight;
+    handleUpdateFieldByObjId(objId, 'polygon', undefined);
+    handleUpdateFieldByObjId(objId, 'boundingBox', {
+      xmin, ymin,
+      xmax: xmin + width,
+      ymax: ymin + height
+    });
+  };
+
   const handleUpdateField = (index: number, field: string, value: any) => {
     if (!report) return;
+
+    if (!historyTimeoutRef.current) {
+        setReportHistory(prev => [...prev, report]);
+        setReportFuture([]);
+    } else {
+        clearTimeout(historyTimeoutRef.current);
+    }
+
+    historyTimeoutRef.current = setTimeout(() => {
+        historyTimeoutRef.current = null;
+    }, 500);
+
     const newObjects = [...report.objects];
     newObjects[index] = { ...newObjects[index], [field]: value };
     setReport({ ...report, objects: newObjects });
@@ -335,6 +815,13 @@ function App() {
       const b64 = await fileToBase64(file);
       const base64Data = b64.split(',')[1];
       
+      if (historyTimeoutRef.current) {
+          clearTimeout(historyTimeoutRef.current);
+          historyTimeoutRef.current = null;
+      }
+      setReportHistory(prev => [...prev, report]);
+      setReportFuture([]);
+
       const newObjects = [...report.objects];
       newObjects[index] = { 
         ...newObjects[index], 
@@ -342,9 +829,10 @@ function App() {
         replacementImageMime: file.type
       };
       setReport({ ...report, objects: newObjects });
-    } catch (err) {
+      toast.success('Replacement image attached successfully');
+    } catch (err: any) {
       console.error(err);
-      alert('Failed to process image');
+      toast.error(err?.message || 'Failed to process object replacement image');
     }
   };
 
@@ -356,10 +844,12 @@ function App() {
       const base64 = await fileToBase64(file);
       const newRefs = [...stageReferences];
       newRefs[index] = base64;
+      saveStageHistory();
       setStageReferences(newRefs);
-    } catch (err) {
+      toast.success('Stage reference image added successfully');
+    } catch (err: any) {
       console.error(err);
-      alert('Failed to process reference image');
+      toast.error(err?.message || 'Failed to process stage reference image');
     }
   };
 
@@ -368,14 +858,15 @@ function App() {
     setIsRevising(true);
     try {
       const base64Data = originalImage.split(',')[1];
-      const result = await generateRevisedImage(base64Data, originalMime, report);
+      const result = await generateRevisedImage(base64Data, originalMime, report, outputAspectRatio);
       if (result) {
         setRevisedImage(result);
         setActiveTab('phase1');
+        toast.success('Revised image generated and applied');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      alert('Failed to generate revised image');
+      toast.error(err?.message || 'Failed to generate revised structural image');
     } finally {
       setIsRevising(false);
     }
@@ -420,7 +911,7 @@ function App() {
       
       // Add Video
       if (validFrames.length > 0) {
-        const videoBlob = await exportVideoBlob(validFrames);
+        const videoBlob = await exportVideoBlob(validFrames, videoFps);
         if (videoBlob.size > 0) {
           zip.file('simulation_video.webm', videoBlob);
         }
@@ -435,8 +926,9 @@ function App() {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Export failed", error);
+      toast.error(error?.message || 'Failed to export simulation data. Please try again.');
     } finally {
       setIsExporting(false);
     }
@@ -448,6 +940,7 @@ function App() {
     setActiveStageIndex(i);
     
     // Clear the current stage
+    saveStageHistory();
     setStages(prev => {
       const next = [...prev];
       next[i] = null;
@@ -490,17 +983,20 @@ function App() {
         previousBase64,
         previousMime,
         refBase64,
-        refMime
+        refMime,
+        outputAspectRatio
       );
       if (result) {
+        saveStageHistory();
         setStages(prev => {
           const next = [...prev];
           next[i] = result;
           return next;
         });
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      toast.error(e?.message || `Failed to generate specific simulation stage`);
     }
     setActiveStageIndex(-1);
     setIsSimulating(false);
@@ -512,6 +1008,7 @@ function App() {
     setActiveTab('phase2');
     
     // Clear old stages
+    saveStageHistory();
     setStages(new Array(9).fill(null));
     const base64Data = originalImage.split(',')[1];
     
@@ -541,9 +1038,11 @@ function App() {
           previousBase64,
           previousMime,
           refBase64,
-          refMime
+          refMime,
+          outputAspectRatio
         );
         if (result) {
+          saveStageHistory();
           setStages(prev => {
             const next = [...prev];
             next[i] = result;
@@ -560,23 +1059,142 @@ function App() {
             }
           }
         }
-      } catch (err) {
+      } catch (err: any) {
         console.error("Failed stage", i, err);
+        toast.error(`Simulation stage ${i + 1} construction failed: ${err?.message || 'Unknown error'}`);
       }
     }
     setIsSimulating(false);
+    toast.success('Simulation run complete');
+  };
+
+  const handleDownloadVideo = async () => {
+    setIsExporting(true);
+    try {
+      const validFrames = [originalImage, ...stages.filter(s => s !== null)] as string[];
+      if (validFrames.length > 0) {
+        const videoBlob = await exportVideoBlob(validFrames, videoFps);
+        const url = URL.createObjectURL(videoBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `simulation_video_fps${videoFps}.webm`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        toast.success(`Video exported at ${videoFps} FPS`);
+      }
+    } catch (err: any) {
+      console.error('Failed to export video', err);
+      toast.error(err?.message || 'Failed to export the simulated WebM video sequence');
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleGenerateVeo = async () => {
+    if (!originalImage || !originalMime || !stages[0]) {
+      toast.error("You need at least an initial structure image and the first simulation stage to generate a realistic Veo video.");
+      return;
+    }
+    try {
+      setIsGeneratingVeo(true);
+      toast.info("Generating cinematic construction transition using Veo (this may take up to 3-5 minutes)...", { duration: 10000 });
+      
+      const startBase64 = stages[0].split(',')[1];
+      const startMime = stages[0].split(';')[0].replace('data:', '');
+      const endBase64 = originalImage.split(',')[1];
+      const endMime = originalImage.split(';')[0].replace('data:', '');
+      
+      const videoUrl = await generateVeoVideoTransition(
+        startBase64,
+        startMime,
+        endBase64,
+        endMime,
+        "A hyperrealistic cinematic timelapse of a bare environment transforming seamlessly into the final constructed architectural building, piece by piece."
+      );
+      
+      if (videoUrl) {
+         setVeoVideoUrl(videoUrl);
+         setIsPlayingVideo(true);
+         toast.success("Veo Video Generated successfully!");
+      } else {
+         toast.error("Failed to generate Video from Veo output");
+      }
+    } catch(err: any) {
+      console.error(err);
+      toast.error(err?.message || "Failed to generate Veo Video");
+    } finally {
+      setIsGeneratingVeo(false);
+    }
+  };
+
+  const handleGenerateStageVideo = async (i: number) => {
+    const startImg = stages[i];
+    const endImg = i < stages.length - 1 ? stages[i+1] : originalImage;
+    const prompt = stagePrompts[i];
+
+    if (!startImg || !endImg) {
+      toast.error("Need both the start image and the end image for this stage to generate the transition video.");
+      return;
+    }
+
+    try {
+      setGeneratingVideoIndex(i);
+      toast.info(`Generating cinematic transition video for Stage ${i+1} using Veo (3-5 mins)...`, { duration: 10000 });
+      
+      const startBase64 = startImg.split(',')[1];
+      const startMime = startImg.split(';')[0].replace('data:', '');
+      const endBase64 = endImg.split(',')[1];
+      const endMime = endImg.split(';')[0].replace('data:', '');
+      
+      const videoUrl = await generateVeoVideoTransition(
+        startBase64,
+        startMime,
+        endBase64,
+        endMime,
+        `A cinematic construction transition timelapse showing: ${prompt}`
+      );
+      
+      if (videoUrl) {
+         saveStageHistory();
+         setStageVideos(prev => {
+            const next = [...prev];
+            next[i] = videoUrl;
+            return next;
+         });
+         toast.success(`Stage ${i+1} Video generated successfully!`);
+      } else {
+         toast.error(`Failed to generate video for Stage ${i+1}`);
+      }
+    } catch(err: any) {
+      console.error(err);
+      toast.error(err?.message || `Failed to generate Veo Video for Stage ${i+1}`);
+    } finally {
+      setGeneratingVideoIndex(null);
+    }
   };
 
   return (
     <div className="flex flex-col h-screen w-full bg-nb-bg text-nb-text font-sans overflow-hidden">
+      <Toaster theme="dark" position="top-center" />
       {/* HEADER */}
       <header className="h-16 border-b border-nb-border flex items-center justify-between px-6 bg-nb-bg/80 backdrop-blur-md shrink-0 z-20 relative">
         <div className="font-extrabold text-lg tracking-tight flex items-center gap-2">
           NANO<span className="text-nb-accent">BANANA</span> <small className="opacity-40 font-normal">v1.0.4</small>
         </div>
         <div className="flex gap-5 items-center">
-          <div className="text-[11px] bg-nb-accent/10 text-nb-accent px-3 py-1 rounded-full border border-nb-accent/20 uppercase tracking-wider font-semibold">
-            {isAnalyzing ? "Scanning: High Resolution" : isSimulating ? "Simulating Construction" : "System Ready"}
+          <div className={cn(
+            "flex items-center gap-2 text-[11px] px-3 py-1.5 rounded-full border uppercase tracking-wider font-semibold transition-all",
+            (isAnalyzing || isRevising || isSimulating || activeAlternativeSearch?.loading) 
+              ? "bg-nb-accent/20 text-nb-accent border-nb-accent/50 shadow-[0_0_10px_rgba(255,225,53,0.2)]" 
+              : "bg-nb-accent/5 text-nb-text-dim border-nb-accent/10"
+          )}>
+            {(isAnalyzing || isRevising || isSimulating || activeAlternativeSearch?.loading) && <Loader2 className="w-3 h-3 animate-spin text-nb-accent" />}
+            {isAnalyzing ? "Scanning: High Resolution" : 
+             isRevising ? "Generating Revision" :
+             isSimulating ? "Simulating Construction" : 
+             activeAlternativeSearch?.loading ? "Searching Alternatives" : "System Ready"}
           </div>
           <button 
             onClick={() => setIsSettingsOpen(true)}
@@ -631,6 +1249,22 @@ function App() {
                   <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
                 </select>
               </div>
+
+              <div className="space-y-2">
+                <label className="text-xs font-semibold text-nb-text-dim uppercase tracking-wider">Output Resolution (Aspect Ratio)</label>
+                <select 
+                  value={outputAspectRatio}
+                  onChange={(e) => setOutputAspectRatio(e.target.value)}
+                  className="w-full bg-nb-bg border border-nb-border rounded px-3 py-2 text-sm text-nb-text outline-none focus:border-nb-accent transition-colors"
+                >
+                  <option value="16:9">16:9 (PC / Landscape)</option>
+                  <option value="9:16">9:16 (Phone / Portrait)</option>
+                  <option value="1:1">1:1 (Square)</option>
+                  <option value="3:4">3:4 (Standard Portrait)</option>
+                  <option value="4:3">4:3 (Standard Landscape)</option>
+                </select>
+                <p className="text-[10px] text-nb-text-dim mt-1">Select the format for generated image textures and video output.</p>
+              </div>
             </div>
 
             <div className="p-4 border-t border-nb-border flex justify-end gap-3 bg-nb-bg">
@@ -670,8 +1304,20 @@ function App() {
             ) : (
               <div className="space-y-6">
                 <div>
+                  <div className="flex justify-between items-center mb-2">
+                    <div className="text-xs text-nb-text-dim">Pan/Zoom available</div>
+                    <button 
+                      onClick={() => setIsDrawBoxMode(!isDrawBoxMode)}
+                      className={cn("flex items-center gap-2 text-xs font-bold uppercase tracking-widest px-3 py-1.5 rounded transition-all border", 
+                        isDrawBoxMode ? "bg-nb-accent text-black border-nb-accent shadow-[0_0_10px_rgba(255,225,53,0.3)]" : "bg-nb-panel text-nb-text hover:text-white border-nb-border hover:bg-nb-hover"
+                      )}
+                    >
+                      <PenTool className="w-3 h-3" />
+                      {isDrawBoxMode ? "Done Editing Boxes" : "Edit Bounding Boxes"}
+                    </button>
+                  </div>
                   <div className="aspect-square bg-black rounded-lg overflow-hidden border border-nb-border relative flex items-center justify-center p-2">
-                    <TransformWrapper ref={transformRef}>
+                    <TransformWrapper ref={transformRef} panning={{ disabled: isDrawBoxMode }}>
                       {({ zoomIn, zoomOut, resetTransform }) => (
                         <>
                           <div className="absolute right-2 bottom-2 flex flex-col gap-1 z-30 bg-black/60 p-1 rounded backdrop-blur-md border border-nb-border">
@@ -684,8 +1330,28 @@ function App() {
                               className="relative flex items-center justify-center w-full h-full"
                               onClick={() => setSelectedObjectId(null)}
                             >
-                              <div className="relative flex max-w-full max-h-full">
-                                <img src={originalImage} alt="Original" className="max-w-full max-h-full object-contain block" />
+                              <div 
+                                ref={imageContainerRef}
+                                className={cn("relative flex max-w-full max-h-full", isDrawBoxMode && selectedObjectId ? "cursor-crosshair" : "")}
+                                onPointerDown={handlePointerDown}
+                                onPointerMove={handlePointerMove}
+                                onPointerUp={handlePointerUp}
+                                onPointerCancel={handlePointerUp}
+                                onPointerLeave={handlePointerUp}
+                              >
+                                <img src={originalImage} alt="Original" className="max-w-full max-h-full object-contain block pointer-events-none" />
+                                
+                                {drawStart && drawCurrent && (
+                                  <div 
+                                    className="absolute border-2 border-red-500 bg-red-500/30 z-[100] pointer-events-none"
+                                    style={{
+                                      top: `${Math.min(drawStart.y, drawCurrent.y) * 100}%`,
+                                      left: `${Math.min(drawStart.x, drawCurrent.x) * 100}%`,
+                                      height: `${Math.abs(drawCurrent.y - drawStart.y) * 100}%`,
+                                      width: `${Math.abs(drawCurrent.x - drawStart.x) * 100}%`
+                                    }}
+                                  />
+                                )}
                                 
                                 <svg className="absolute inset-0 w-full h-full pointer-events-none z-10" viewBox="0 0 100 100" preserveAspectRatio="none">
                                   {report && report.objects.map(obj => {
@@ -723,16 +1389,55 @@ function App() {
                                 </svg>
                                 
                                 {report && report.objects.map(obj => {
-                                  // Fallback for older saves that only have boundingBox
-                                  if (obj.polygon || !obj.boundingBox) return null;
+                                  let boundingBox = obj.boundingBox;
+                                  if (!boundingBox && obj.polygon && obj.polygon.length > 0) {
+                                    boundingBox = {
+                                      xmin: Math.min(...obj.polygon.map(p => p.x)),
+                                      ymin: Math.min(...obj.polygon.map(p => p.y)),
+                                      xmax: Math.max(...obj.polygon.map(p => p.x)),
+                                      ymax: Math.max(...obj.polygon.map(p => p.y)),
+                                    };
+                                  }
+
+                                  if (obj.polygon && !isDrawBoxMode && !obj.boundingBox) return null; // render polygon normally if not editing
+                                  if (!boundingBox) return null;
+                                  
                                   const isHovered = hoveredObjectId === obj.id;
                                   const isSelected = selectedObjectId === obj.id;
                                   const isActive = isHovered || isSelected;
                                   
-                                  const top = `${obj.boundingBox.ymin * 100}%`;
-                                  const left = `${obj.boundingBox.xmin * 100}%`;
-                                  const height = `${(obj.boundingBox.ymax - obj.boundingBox.ymin) * 100}%`;
-                                  const width = `${(obj.boundingBox.xmax - obj.boundingBox.xmin) * 100}%`;
+                                  if (isDrawBoxMode && isSelected && imageContainerRef.current) {
+                                    const { width: cWidth, height: cHeight } = imageContainerRef.current.getBoundingClientRect();
+                                    return (
+                                      <Rnd
+                                        key={`bbox-edit-${obj.id}`}
+                                        className="border-2 border-nb-accent bg-nb-accent/20 z-50 pointer-events-auto"
+                                        bounds="parent"
+                                        size={{
+                                          width: (boundingBox.xmax - boundingBox.xmin) * cWidth,
+                                          height: (boundingBox.ymax - boundingBox.ymin) * cHeight
+                                        }}
+                                        position={{
+                                          x: boundingBox.xmin * cWidth,
+                                          y: boundingBox.ymin * cHeight
+                                        }}
+                                        onDragStart={(e: any) => { e.stopPropagation(); }}
+                                        onDragStop={(e: any, d: any) => handleDragStop(obj.id, e, d)}
+                                        onResizeStart={(e: any) => { e.stopPropagation(); }}
+                                        onResizeStop={(e: any, dir: any, ref: any, delta: any, position: any) => handleResizeStop(obj.id, e, dir, ref, delta, position)}
+                                        onMouseEnter={() => setHoveredObjectId(obj.id)}
+                                      >
+                                        <div className="absolute -top-6 left-0 bg-nb-accent text-black text-[10px] font-bold px-2 py-0.5 whitespace-nowrap rounded-t pointer-events-none">
+                                          {obj.name}
+                                        </div>
+                                      </Rnd>
+                                    );
+                                  }
+                                  
+                                  const top = `${boundingBox.ymin * 100}%`;
+                                  const left = `${boundingBox.xmin * 100}%`;
+                                  const height = `${(boundingBox.ymax - boundingBox.ymin) * 100}%`;
+                                  const width = `${(boundingBox.xmax - boundingBox.xmin) * 100}%`;
                                   
                                   return (
                                     <div 
@@ -834,7 +1539,45 @@ function App() {
         {/* MIDDLE COLUMN: Data Table */}
         <Panel defaultSize={45} minSize={30} className="bg-nb-bg flex flex-col h-full overflow-hidden">
           <div className="h-12 shrink-0 flex items-center justify-between px-4 border-b border-nb-border text-xs font-semibold text-nb-text-dim uppercase tracking-wider">
-            JSON Object Table (Live Inference)
+            <div className="flex items-center gap-4">
+              <span>JSON Object Table (Live Inference)</span>
+              <button
+                onClick={handleAddObject}
+                className="bg-nb-accent text-black px-2 py-1 rounded font-bold hover:opacity-90 transition-colors flex items-center gap-1"
+                title="Add new object manually"
+              >
+                + Add Object
+              </button>
+              
+              {checkedObjectIds.size >= 2 && (
+                <button
+                  onClick={handleGroupSelected}
+                  className="bg-nb-accent text-black px-2 py-1 rounded font-bold hover:opacity-90 transition-colors flex items-center gap-1"
+                >
+                  <Layers className="w-3 h-3" />
+                  Group Selected ({checkedObjectIds.size})
+                </button>
+              )}
+
+              <div className="flex items-center gap-1 bg-nb-bg border border-nb-border rounded h-7 px-1">
+                <button 
+                  onClick={handleUndo}
+                  disabled={!report || reportHistory.length === 0}
+                  className="p-1 text-nb-text-dim hover:text-nb-accent hover:bg-nb-hover rounded disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+                  title="Undo object modification"
+                >
+                  <Undo2 className="w-4 h-4" />
+                </button>
+                <button 
+                  onClick={handleRedo}
+                  disabled={!report || reportFuture.length === 0}
+                  className="p-1 text-nb-text-dim hover:text-nb-accent hover:bg-nb-hover rounded disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+                  title="Redo object modification"
+                >
+                  <Redo2 className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
             <button 
               disabled={!report || isRevising}
               onClick={generateRevision}
@@ -854,24 +1597,31 @@ function App() {
               <table className="w-full text-left text-xs border-collapse table-fixed min-w-max">
                 <thead className="sticky top-0 bg-nb-panel drop-shadow-md z-20">
                   <tr>
+                    <ResizableHeader id="select" title="" width={colWidths.select} />
                     <ResizableHeader id="id" title="ID" width={colWidths.id} />
                     <ResizableHeader id="name" title="Class / Name" width={colWidths.name} />
+                    <ResizableHeader id="description" title="Description" width={colWidths.description || 200} />
                     <ResizableHeader id="color" title="Color" width={colWidths.color} />
                     <ResizableHeader id="location" title="Location" width={colWidths.location} />
                     <ResizableHeader id="orientation" title="Orientation" width={colWidths.orientation} />
                     <ResizableHeader id="material" title="Inferred Material" width={colWidths.material} />
                     <ResizableHeader id="hidden" title="Hidden Elements" width={colWidths.hidden} />
                     <ResizableHeader id="conf" title="Conf." width={colWidths.conf} />
+                    <th className="p-3 text-nb-text-dim border-b border-nb-border font-medium relative select-none bg-nb-panel w-10"></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {flattenedObjects.map(({ obj, index: i, depth }) => (
+                  {flattenedObjects.map(({ obj, index: i, depth, hasChildren }) => (
                     <tr 
                       key={obj.id} 
                       id={`row-${obj.id}`}
                       className={cn(
                         "transition-colors select-none border-b border-nb-border cursor-pointer",
-                        (hoveredObjectId === obj.id || selectedObjectId === obj.id) ? "bg-nb-accent/20" : "hover:bg-nb-hover"
+                        (hoveredObjectId === obj.id || selectedObjectId === obj.id) 
+                          ? "bg-nb-accent/20" 
+                          : selectedObjectId && obj.parentId === selectedObjectId 
+                            ? "bg-nb-accent/10 shadow-[inset_4px_0_0_0_var(--color-nb-accent)]" 
+                            : "hover:bg-nb-hover"
                       )}
                       onMouseEnter={() => setHoveredObjectId(obj.id)}
                       onMouseLeave={() => setHoveredObjectId(null)}
@@ -880,11 +1630,20 @@ function App() {
                         transformRef.current?.zoomToElement(`bbox-${obj.id}`, 3, 400);
                       }}
                     >
+                      <td className="px-3 py-2 border-b border-nb-border align-top text-center w-8">
+                        <input
+                          type="checkbox"
+                          checked={checkedObjectIds.has(obj.id)}
+                          onChange={() => toggleObjectCheck(obj.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="cursor-pointer"
+                        />
+                      </td>
                       <td className="px-3 py-2 border-b border-nb-border font-mono text-nb-accent font-bold align-top relative">
                         <div className="flex items-start gap-2 relative h-full min-h-[40px]" style={{ paddingLeft: `${depth * 1.5}rem` }}>
                           {depth > 0 && (
                             <div 
-                              className="absolute top-0 w-3 border-l border-b border-nb-border/70" 
+                              className="absolute top-0 w-3 border-l border-b border-nb-border/70 group-hover:border-nb-accent/50 transition-colors" 
                               style={{ 
                                 left: `${(depth - 1) * 1.5 + 0.5}rem`, 
                                 height: '18px', 
@@ -892,7 +1651,32 @@ function App() {
                               }} 
                             />
                           )}
-                          <span className="mt-0.5">{obj.id.toUpperCase().replace('OBJ', '#')}</span>
+                          {hasChildren ? (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleCollapse(obj.id);
+                              }}
+                              className="absolute left-[-0.25rem] mt-0.5 p-1 text-nb-text-dim hover:text-nb-accent bg-nb-bg hover:bg-nb-panel border border-nb-border hover:border-nb-accent/50 rounded z-10 transition-colors flex items-center justify-center shrink-0"
+                              style={{ transform: `translate(${depth * 1.5}rem, 0)` }}
+                            >
+                              {collapsedIds.has(obj.id) ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                            </button>
+                          ) : null}
+                          <input 
+                            key={`id-input-${obj.id}`}
+                            className={cn(
+                              "mt-0.5 w-[calc(100%-1.25rem)] bg-transparent border-b border-transparent focus:border-nb-accent outline-none transition-colors",
+                              hasChildren ? "ml-6" : ""
+                            )}
+                            defaultValue={obj.id}
+                            onBlur={(e) => {
+                              const success = handleUpdateId(obj.id, e.target.value);
+                              if (!success) {
+                                e.target.value = obj.id;
+                              }
+                            }}
+                          />
                         </div>
                       </td>
                       <td className="px-3 py-2 border-b border-nb-border align-top">
@@ -900,6 +1684,14 @@ function App() {
                           className="w-full bg-transparent border-b border-transparent focus:border-nb-accent text-xs outline-none transition-colors" 
                           value={obj.name}
                           onChange={(e) => handleUpdateField(i, 'name', e.target.value)}
+                        />
+                      </td>
+                      <td className="px-3 py-2 border-b border-nb-border align-top">
+                        <textarea 
+                          className="w-full bg-transparent border border-transparent focus:border-nb-accent rounded p-1 text-xs outline-none transition-colors overflow-hidden resize-none min-h-[40px] m-0" 
+                          value={obj.description ?? ''}
+                          onChange={(e) => handleUpdateField(i, 'description', e.target.value)}
+                          placeholder="Description..."
                         />
                       </td>
                       <td className="px-3 py-2 border-b border-nb-border align-top">
@@ -936,9 +1728,31 @@ function App() {
                       </td>
                       <td className="px-3 py-2 border-b border-nb-border align-top text-nb-text-dim text-[11px] font-mono leading-tight">
                         <div className="flex flex-col gap-1">
-                          <span>X: {obj.locationX?.toFixed(1) ?? 'N/A'}%</span>
-                          <span>Y: {obj.locationY?.toFixed(1) ?? 'N/A'}%</span>
-                          <span className="truncate" title={obj.approximateDimension}>{obj.approximateDimension ?? 'N/A'}</span>
+                          <div className="flex items-center gap-1">
+                            <span>X:</span>
+                            <input 
+                              type="number"
+                              className="w-10 bg-transparent border-b border-transparent focus:border-nb-accent text-[11px] outline-none transition-colors"
+                              value={obj.locationX ?? ''}
+                              onChange={(e) => handleUpdateField(i, 'locationX', parseFloat(e.target.value))}
+                            />%
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <span>Y:</span>
+                            <input 
+                              type="number"
+                              className="w-10 bg-transparent border-b border-transparent focus:border-nb-accent text-[11px] outline-none transition-colors"
+                              value={obj.locationY ?? ''}
+                              onChange={(e) => handleUpdateField(i, 'locationY', parseFloat(e.target.value))}
+                            />%
+                          </div>
+                          <input 
+                            className="w-full bg-transparent border-b border-transparent focus:border-nb-accent text-[11px] outline-none transition-colors truncate" 
+                            title={obj.approximateDimension}
+                            value={obj.approximateDimension ?? ''}
+                            onChange={(e) => handleUpdateField(i, 'approximateDimension', e.target.value)}
+                            placeholder="Dimension..."
+                          />
                         </div>
                       </td>
                       <td className="px-3 py-2 border-b border-nb-border align-top text-nb-text-dim text-[11px] leading-tight">
@@ -984,6 +1798,15 @@ function App() {
                       </td>
                       <td className="px-3 py-2 border-b border-nb-border font-mono text-[#10b981] font-bold align-top">
                         {(obj.confidenceScore * 100).toFixed(0)}%
+                      </td>
+                      <td className="px-3 py-2 border-b border-nb-border align-top text-center">
+                        <button
+                          onClick={(e) => { e.stopPropagation(); handleDeleteObject(obj.id, obj.name); }}
+                          className="p-1 text-nb-text-dim hover:text-red-500 hover:bg-nb-hover rounded transition-colors"
+                          title="Delete Object"
+                        >
+                          <Trash className="w-4 h-4" />
+                        </button>
                       </td>
                     </tr>
                   ))}
@@ -1055,19 +1878,48 @@ function App() {
               <div className="flex-1 flex flex-col">
                 <div className="flex justify-between items-center mb-4 shrink-0">
                   <h3 className="text-xs font-semibold text-nb-text flex items-center gap-2 uppercase tracking-widest">
-                    Construction Output
+                    Construction Timeline
                   </h3>
                   <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1 bg-nb-bg border border-nb-border rounded h-7 px-1 mr-1">
+                      <button 
+                        onClick={handleStageUndo}
+                        disabled={stageHistory.length === 0}
+                        className="p-1 text-nb-text-dim hover:text-nb-accent hover:bg-nb-hover rounded disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+                        title="Undo timeline modifications"
+                      >
+                        <Undo2 className="w-4 h-4" />
+                      </button>
+                      <button 
+                        onClick={handleStageRedo}
+                        disabled={stageFuture.length === 0}
+                        className="p-1 text-nb-text-dim hover:text-nb-accent hover:bg-nb-hover rounded disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+                        title="Redo timeline modifications"
+                      >
+                        <Redo2 className="w-4 h-4" />
+                      </button>
+                    </div>
                     <button 
                       onClick={() => {
                         setVideoFrameIndex(0);
+                        setIsVideoPaused(false);
                         setIsPlayingVideo(true);
+                        setVeoVideoUrl(null); // Clear Veo video if playing normal sequence
                       }}
                       disabled={!stages.some(s => s !== null)}
                       className="flex items-center gap-2 bg-nb-panel border border-nb-border text-nb-text hover:text-nb-accent disabled:opacity-50 disabled:cursor-not-allowed px-3 py-1.5 rounded text-xs font-bold transition-colors"
-                      title="Play Simulation Video"
+                      title="Play Simulation Sequence"
                     >
-                      <Play className="w-3 h-3" /> Play Video
+                      <Play className="w-3 h-3" /> Sequence
+                    </button>
+                    <button 
+                      onClick={handleGenerateVeo}
+                      disabled={!stages.some(s => s !== null) || isGeneratingVeo}
+                      className="flex items-center gap-2 bg-nb-panel border border-nb-border text-nb-text hover:text-nb-accent disabled:opacity-50 disabled:cursor-not-allowed px-3 py-1.5 rounded text-xs font-bold transition-colors"
+                      title="Generate Realistic Flow Video with Veo AI"
+                    >
+                      {isGeneratingVeo ? <Loader2 className="w-3 h-3 animate-spin" /> : <Film className="w-3 h-3" />} 
+                      {isGeneratingVeo ? "Generating..." : "Veo Reality"}
                     </button>
                     <button 
                       onClick={startSimulation}
@@ -1122,15 +1974,22 @@ function App() {
                             </div>
                           </div>
                         </div>
-                        <textarea
-                          className="text-xs text-nb-text bg-transparent border-b border-transparent focus:border-nb-accent outline-none resize-none w-full custom-scrollbar"
-                          rows={3}
+                        <PromptEditor
                           value={desc}
-                          onChange={(e) => {
+                          onChange={(val) => {
                             const newPrompts = [...stagePrompts];
-                            newPrompts[i] = e.target.value;
+                            newPrompts[i] = val;
+                            saveStageHistory();
                             setStagePrompts(newPrompts);
                           }}
+                          onReset={() => {
+                            const newPrompts = [...stagePrompts];
+                            newPrompts[i] = STAGES[i];
+                            saveStageHistory();
+                            setStagePrompts(newPrompts);
+                          }}
+                          defaultPrompt={STAGES[i]}
+                          rows={3}
                         />
                         
                         <div className="absolute right-3 top-1/2 -translate-y-1/2 flex flex-col gap-2">
@@ -1151,6 +2010,28 @@ function App() {
                           >
                             {isSimulating && activeStageIndex === i ? <Loader2 className="w-4 h-4 animate-spin"/> : <Wand2 className="w-4 h-4" />}
                           </button>
+                          {(stages[i] && (i < stages.length - 1 ? stages[i+1] : originalImage)) && (
+                            <button
+                              className="p-2 text-nb-text-dim hover:text-nb-accent bg-black/20 hover:bg-black/40 rounded transition-colors disabled:opacity-50"
+                              onClick={() => handleGenerateStageVideo(i)}
+                              disabled={generatingVideoIndex !== null}
+                              title={`Generate Veo Transition Video to ${i < stages.length - 1 ? 'Stage ' + (i+2) : 'Final Image'}`}
+                            >
+                              {generatingVideoIndex === i ? <Loader2 className="w-4 h-4 animate-spin text-nb-accent"/> : <Video className="w-4 h-4" />}
+                            </button>
+                          )}
+                          {stageVideos[i] && (
+                            <button
+                               className="p-2 text-nb-accent hover:text-white bg-black/20 hover:bg-black/40 rounded transition-colors"
+                               onClick={() => {
+                                  setVeoVideoUrl(stageVideos[i]);
+                                  setIsPlayingVideo(true);
+                               }}
+                               title="Play Veo Stage Video"
+                            >
+                               <Play className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1213,14 +2094,21 @@ function App() {
             <div className="flex items-center justify-between px-4 py-3 border-b border-nb-border shrink-0 bg-nb-panel">
               <div className="flex flex-col flex-1 mr-4">
                 <span className="text-nb-accent font-bold text-lg uppercase tracking-widest leading-none mb-1">Stage {selectedStageIndex + 1}</span>
-                <textarea 
-                  className="text-nb-text-dim text-xs bg-[#111] border border-nb-border focus:border-nb-accent rounded p-1 outline-none resize-none custom-scrollbar transition-colors w-full"
+                <PromptEditor
                   value={stagePrompts[selectedStageIndex]}
-                  onChange={(e) => {
+                  onChange={(val) => {
                     const newPrompts = [...stagePrompts];
-                    newPrompts[selectedStageIndex] = e.target.value;
+                    newPrompts[selectedStageIndex] = val;
+                    saveStageHistory();
                     setStagePrompts(newPrompts);
                   }}
+                  onReset={() => {
+                    const newPrompts = [...stagePrompts];
+                    newPrompts[selectedStageIndex] = STAGES[selectedStageIndex];
+                    saveStageHistory();
+                    setStagePrompts(newPrompts);
+                  }}
+                  defaultPrompt={STAGES[selectedStageIndex]}
                   rows={2}
                 />
               </div>
@@ -1355,36 +2243,149 @@ function App() {
                 <span className="text-nb-accent font-bold text-lg uppercase tracking-widest leading-none">Simulation Video</span>
                 <span className="text-nb-text-dim text-xs mt-1">Playing generated sequence</span>
               </div>
-              <button 
-                onClick={() => setIsPlayingVideo(false)}
-                className="p-2 text-nb-text hover:text-white bg-nb-panel border border-nb-border rounded hover:bg-red-500/20 hover:border-red-500/50 transition-colors"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-3">
+                {veoVideoUrl ? (
+                  <a
+                    href={veoVideoUrl}
+                    download="veo_simulation.mp4"
+                    className="flex items-center gap-2 bg-nb-accent text-black px-3 py-1.5 rounded hover:opacity-90 transition-colors text-xs font-bold"
+                    title="Download Veo Video"
+                  >
+                    <Download className="w-4 h-4" />
+                    Download Video
+                  </a>
+                ) : (
+                  <button
+                    onClick={handleDownloadVideo}
+                    disabled={isExporting}
+                    className="flex items-center gap-2 bg-nb-accent text-black px-3 py-1.5 rounded hover:opacity-90 transition-colors text-xs font-bold disabled:opacity-50"
+                    title={`Download as WebM (${videoFps} FPS)`}
+                  >
+                    {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                    Download WebM
+                  </button>
+                )}
+                <button 
+                  onClick={() => setIsPlayingVideo(false)}
+                  className="p-2 text-nb-text hover:text-white bg-nb-panel border border-nb-border rounded hover:bg-red-500/20 hover:border-red-500/50 transition-colors"
+                  title="Close Video Player"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
             
             <div className="flex-1 overflow-hidden relative flex items-center justify-center bg-[#000]">
-              <div className="w-full h-full flex items-center justify-center relative">
-                {(() => {
-                  const validFrames = [originalImage, ...stages.filter(s => s !== null)] as string[];
-                  return validFrames.map((frameSrc, index) => (
-                    <img 
-                      key={index}
-                      src={frameSrc} 
-                      alt={`Frame ${index}`} 
+              {veoVideoUrl ? (
+                <div className="w-full h-full flex items-center justify-center relative">
+                  <video 
+                    src={veoVideoUrl}
+                    controls
+                    autoPlay
+                    loop
+                    className="max-w-full max-h-full object-contain"
+                  />
+                </div>
+              ) : (
+                <>
+                  <div className="w-full h-full flex items-center justify-center relative">
+                    {(() => {
+                      const validFrames = [originalImage, ...stages.filter(s => s !== null)] as string[];
+                      return validFrames.map((frameSrc, index) => (
+                        <img 
+                          key={index}
+                          src={frameSrc} 
+                          alt={`Frame ${index}`} 
+                          className={cn(
+                            "absolute max-w-full max-h-full object-contain pointer-events-none transition-opacity duration-500", 
+                            videoFrameIndex === index ? "opacity-100" : "opacity-0"
+                          )} 
+                        />
+                      ));
+                    })()}
+                  </div>
+                  <div className="absolute bottom-20 left-1/2 -translate-x-1/2 w-full max-w-lg flex items-center gap-3 bg-nb-panel/80 backdrop-blur rounded-full px-4 py-2 border border-nb-border shadow-xl">
+                    <span className="text-[10px] font-mono text-nb-text-dim w-4 text-center">0</span>
+                    {(() => {
+                      const maxFrames = [originalImage, ...stages.filter(s => s !== null)].length - 1;
+                      return (
+                        <input
+                          type="range"
+                          min={0}
+                          max={maxFrames > 0 ? maxFrames : 1}
+                          value={videoFrameIndex}
+                          onChange={(e) => {
+                            setVideoFrameIndex(Number(e.target.value));
+                            setIsVideoPaused(true);
+                          }}
+                          className="w-full flex-1 h-1 bg-nb-bg rounded-lg appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:bg-nb-accent [&::-webkit-slider-thumb]:rounded-full hover:[&::-webkit-slider-thumb]:scale-110 [&::-webkit-slider-thumb]:transition-transform [&::-moz-range-thumb]:w-4 [&::-moz-range-thumb]:h-4 [&::-moz-range-thumb]:bg-nb-accent [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-none hover:[&::-moz-range-thumb]:scale-110 [&::-moz-range-thumb]:transition-transform"
+                        />
+                      );
+                    })()}
+                    <span className="text-[10px] font-mono text-nb-text-dim w-4 text-center">{[originalImage, ...stages.filter(s => s !== null)].length - 1}</span>
+                  </div>
+                  <div className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-nb-panel/80 backdrop-blur border border-nb-border px-4 py-2 rounded-full flex items-center gap-4 shadow-xl">
+                    <button
+                      onClick={() => {
+                        setVideoFrameIndex((prev) => Math.max(0, prev - 1));
+                        setIsVideoPaused(true);
+                      }}
+                      className="p-1 text-nb-text hover:text-white transition-colors"
+                      title="Previous Frame"
+                    >
+                      <ChevronLeft className="w-5 h-5" />
+                    </button>
+                    <button
+                      onClick={() => setIsVideoPaused(!isVideoPaused)}
+                      className="p-1 text-nb-text hover:text-white transition-colors"
+                      title={isVideoPaused ? "Play" : "Pause"}
+                    >
+                      {isVideoPaused ? <Play className="w-5 h-5" /> : <Pause className="w-5 h-5" />}
+                    </button>
+                    <button
+                      onClick={() => {
+                        const validFrames = [originalImage, ...stages.filter(s => s !== null)];
+                        setVideoFrameIndex((prev) => Math.min(validFrames.length - 1, prev + 1));
+                        setIsVideoPaused(true);
+                      }}
+                      className="p-1 text-nb-text hover:text-white transition-colors"
+                      title="Next Frame"
+                    >
+                      <ChevronRight className="w-5 h-5" />
+                    </button>
+                    <div className="w-px h-4 bg-nb-border mx-2" />
+                    <button
+                      onClick={() => setIsVideoLooping(!isVideoLooping)}
                       className={cn(
-                        "absolute max-w-full max-h-full object-contain pointer-events-none transition-opacity duration-500", 
-                        videoFrameIndex === index ? "opacity-100" : "opacity-0"
-                      )} 
-                    />
-                  ));
-                })()}
-              </div>
-              <div className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-nb-panel/80 backdrop-blur border border-nb-border px-4 py-2 rounded-full flex items-center gap-4 shadow-xl">
-                <span className="text-xs font-mono font-bold text-nb-accent tracking-widest">
-                  FRAME {videoFrameIndex} / {[originalImage, ...stages.filter(s => s !== null)].length - 1}
-                </span>
-              </div>
+                        "p-1 transition-colors",
+                        isVideoLooping ? "text-nb-accent" : "text-nb-text hover:text-white"
+                      )}
+                      title={isVideoLooping ? "Loop On" : "Loop Off"}
+                    >
+                      <Repeat className="w-5 h-5" />
+                    </button>
+                    <div className="w-px h-4 bg-nb-border mx-2" />
+                    <span className="text-xs font-mono font-bold text-nb-accent tracking-widest whitespace-nowrap">
+                      FRAME {videoFrameIndex} / {[originalImage, ...stages.filter(s => s !== null)].length - 1}
+                    </span>
+                    <div className="w-px h-4 bg-nb-border mx-2" />
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] text-nb-text-dim uppercase tracking-wider font-bold">Speed:</span>
+                      <select
+                        value={videoFps}
+                        onChange={(e) => setVideoFps(Number(e.target.value))}
+                        className="bg-transparent text-xs font-mono font-bold text-nb-accent outline-none cursor-pointer"
+                      >
+                        <option value={0.5}>0.5 FPS</option>
+                        <option value={1}>1 FPS</option>
+                        <option value={2}>2 FPS</option>
+                        <option value={4}>4 FPS</option>
+                        <option value={10}>10 FPS</option>
+                      </select>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>

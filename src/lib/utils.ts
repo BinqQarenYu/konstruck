@@ -15,7 +15,7 @@ export function fileToBase64(file: File): Promise<string> {
   });
 }
 
-export const exportVideoBlob = async (frames: string[]): Promise<Blob> => {
+export const exportVideoBlob = async (frames: string[], fps: number = 1): Promise<Blob> => {
   return new Promise(async (resolve) => {
     if (frames.length === 0) {
       resolve(new Blob());
@@ -56,7 +56,7 @@ export const exportVideoBlob = async (frames: string[]): Promise<Blob> => {
         await new Promise(r => { img.onload = r; });
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        await new Promise(r => setTimeout(r, 1000)); // record each frame for 1 second
+        await new Promise(r => setTimeout(r, 1000 / fps)); // record each frame for 1/fps seconds
     }
     
     mediaRecorder.stop();

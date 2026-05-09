@@ -13,6 +13,7 @@ export interface ObjectInference {
   id: string;
   name: string;
   color: string;
+  description: string;
   locationX: number;
   locationY: number;
   ratioToWhole: number;
@@ -22,6 +23,7 @@ export interface ObjectInference {
   confidenceScore: number;
   hiddenElements: string;
   inferredMaterial: string;
+  boundingBox?: { ymin: number; xmin: number; ymax: number; xmax: number };
   replacementImageBase64?: string;
   replacementImageMime?: string;
   polygon?: Point2D[];
@@ -45,7 +47,7 @@ export async function analyzeImage(base64Image: string, mimeType: string, modelN
           mimeType: mimeType
         }
       },
-      "Analyze this image at the highest possible resolution. Detect all objects possible. Perform a highly granular, piece-by-piece architectural and interior deconstruction. Establish relationships between objects by identifying sub-components and assigning them a 'parentId' matching the main object's ID. Break down walls into individual segments. Break down windows individually framing and panes. Break down furniture. Include floor segments, roof panels, structural beams, and exterior cladding as separate entities. For each entity, determine its hierarchical relationship: if it is part of a larger structure, provide the parent object's ID in 'parentId'. If it is a top-level object, 'parentId' should be null. Provide detailed properties: exact location, dimension ratio, relative orientations, and confidence score. Crucially, deduce what is hidden or makes up the structure and guess the material. Also trace the exact outline of each object and provide it as a precise 2D polygon traversing its vertices."
+      "Analyze this image at the highest possible resolution. Detect all objects possible. Perform a highly granular, piece-by-piece architectural and interior deconstruction. Establish relationships between objects by identifying sub-components and assigning them a 'parentId' matching the main object's ID. Break down walls into individual segments. Break down windows individually framing and panes. Break down furniture. Include floor segments, roof panels, structural beams, and exterior cladding as separate entities. For each entity, determine its hierarchical relationship: if it is part of a larger structure, provide the parent object's ID in 'parentId'. If it is a top-level object, 'parentId' should be null. Provide detailed properties: exact location, dimension ratio, relative orientations, and confidence score. Crucially, extend the object detection to infer and describe hidden or occluded elements based on context, object type, and proximity to other objects. For objects like walls, infer their unseen sides and structure (e.g., 'farside of wall', 'wall frame'). For objects like chairs, infer unseen parts (e.g., 'underside', 'back frame'). Detail these hidden parts and their properties in 'hiddenElements', deduce the material, and trace the exact outline of each object as a precise 2D polygon traversing its vertices."
     ],
     config: {
       responseMimeType: "application/json",
@@ -59,6 +61,7 @@ export async function analyzeImage(base64Image: string, mimeType: string, modelN
               properties: {
                 id: { type: Type.STRING, description: "Unique identifier, e.g., obj-001" },
                 name: { type: Type.STRING, description: "Name of the object" },
+                description: { type: Type.STRING, description: "Detailed textual description of the object" },
                 color: { type: Type.STRING, description: "Prominent color" },
                 locationX: { type: Type.NUMBER, description: "Approximate X coordinate percentage (0-100)" },
                 locationY: { type: Type.NUMBER, description: "Approximate Y coordinate percentage (0-100)" },
@@ -67,7 +70,7 @@ export async function analyzeImage(base64Image: string, mimeType: string, modelN
                 orientationToVanishingPoint: { type: Type.STRING, description: "Orientation relative to vanishing point" },
                 objectOrientation: { type: Type.STRING, description: "Pitch, yaw, roll approximate" },
                 confidenceScore: { type: Type.NUMBER, description: "Confidence score 0.0 to 1.0" },
-                hiddenElements: { type: Type.STRING, description: "What is highly likely hidden behind or making up the structure?" },
+                hiddenElements: { type: Type.STRING, description: "Inferred hidden or occluded elements based on context, object type, and proximity. E.g., for walls infer 'farside of wall' or 'wall frame', for chairs infer 'underside' or 'back frame'." },
                 inferredMaterial: { type: Type.STRING, description: "Inferred material (wood, metal, brick, etc) with reasoning" },
                 parentId: { type: Type.STRING, nullable: true, description: "ID of the parent object if this is a sub-component. Null if it is a top-level object." },
                 polygon: { 
@@ -83,7 +86,7 @@ export async function analyzeImage(base64Image: string, mimeType: string, modelN
                   }
                 }
               },
-              required: ["id", "name", "color", "locationX", "locationY", "ratioToWhole", "approximateDimension", "orientationToVanishingPoint", "objectOrientation", "confidenceScore", "hiddenElements", "inferredMaterial", "polygon"]
+              required: ["id", "name", "description", "color", "locationX", "locationY", "ratioToWhole", "approximateDimension", "orientationToVanishingPoint", "objectOrientation", "confidenceScore", "hiddenElements", "inferredMaterial", "polygon"]
             }
           }
         },
@@ -102,7 +105,7 @@ export async function analyzeImage(base64Image: string, mimeType: string, modelN
   };
 }
 
-export async function generateRevisedImage(base64Image: string, mimeType: string, report: ImageReport): Promise<string | null> {
+export async function generateRevisedImage(base64Image: string, mimeType: string, report: ImageReport, aspectRatio: string = "1:1"): Promise<string | null> {
   const ai = getGenAIClient();
   const customPrompt = "You are a professional architectural renderer editing this image based on user refinements. Here is a definitive list of the edited objects to place in the scene, modifying the original layout: " + JSON.stringify(report.objects) + ". Please render the revised scene seamlessly.";
   
@@ -128,7 +131,7 @@ export async function generateRevisedImage(base64Image: string, mimeType: string
     },
     config: {
       imageConfig: {
-        aspectRatio: "1:1",
+        aspectRatio: aspectRatio,
         imageSize: "1K"
       }
     }
@@ -177,6 +180,50 @@ You must use your search capabilities to find real, current products online. Ret
   }
 }
 
+export async function generateVeoVideoTransition(
+  startImageBase64: string,
+  startMimeType: string,
+  endImageBase64: string,
+  endMimeType: string,
+  prompt: string
+): Promise<string | null> {
+  const ai = getGenAIClient();
+  let operation = await ai.models.generateVideos({
+    model: 'veo-3.1-lite-generate-preview',
+    prompt: prompt,
+    image: {
+      imageBytes: startImageBase64,
+      mimeType: startMimeType,
+    },
+    config: {
+      numberOfVideos: 1,
+      resolution: '720p',
+      lastFrame: {
+        imageBytes: endImageBase64,
+        mimeType: endMimeType,
+      },
+      aspectRatio: '16:9'
+    }
+  });
+
+  while (!operation.done) {
+    await new Promise(resolve => setTimeout(resolve, 10000));
+    operation = await ai.operations.getVideosOperation({operation: operation});
+  }
+
+  const downloadLink = operation.response?.generatedVideos?.[0]?.video?.uri;
+  if (!downloadLink) return null;
+
+  const response = await fetch(downloadLink, {
+    method: 'GET',
+    headers: {
+      'x-goog-api-key': process.env.GEMINI_API_KEY as string,
+    },
+  });
+
+  const blob = await response.blob();
+  return URL.createObjectURL(blob);
+}
 export const STAGES = [
   "Background and environment only (all scene objects removed)",
   "Base and foundation construction",
@@ -197,7 +244,8 @@ export async function generateStageImage(
   previousStageBase64?: string,
   previousStageMime?: string,
   referenceImageBase64?: string,
-  referenceImageMime?: string
+  referenceImageMime?: string,
+  aspectRatio: string = "1:1"
 ): Promise<string | null> {
   const ai = getGenAIClient();
   let customPrompt = `Time-series simulated construction. We are generating the transitional flow to stage: "${stageDesc}". 
@@ -244,7 +292,7 @@ Rule 3: Keep the background and perspective strictly identical to the original i
       parts: parts
     },
     config: {
-      imageConfig: { aspectRatio: "1:1", imageSize: "1K" }
+      imageConfig: { aspectRatio: aspectRatio, imageSize: "1K" }
     }
   });
 
